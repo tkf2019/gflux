@@ -24,6 +24,7 @@
 #include <asm/trap_pf.h>
 
 int gflux_host_dev_fd = -1;
+bool gflux_direct_uaccess __ro_after_init;
 #ifdef CONFIG_RING2
 static bool local_revoke __ro_after_init;
 #endif
@@ -39,8 +40,12 @@ void gflux_host_dev_init(void)
 	if (gflux_host_dev_fd < 0)
 		panic("cannot open " GFLUX_DEV_PATH);
 #ifdef CONFIG_RING2
-	local_revoke = gflux_host_dev_call_mm(GFLUX_DEV_IO_MM_FEATURES, 0) &
-		       GFLUX_MM_FEATURE_LOCAL_REVOKE;
+	long features = gflux_host_dev_call_mm(GFLUX_DEV_IO_MM_FEATURES, 0);
+
+	if (features > 0) {
+		local_revoke = features & GFLUX_MM_FEATURE_LOCAL_REVOKE;
+		gflux_direct_uaccess = features & GFLUX_MM_FEATURE_DIRECT_UACCESS;
+	}
 #endif
 #endif
 }

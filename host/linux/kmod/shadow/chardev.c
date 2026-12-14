@@ -3,6 +3,8 @@
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <asm/processor.h>
+#include <asm/special_insns.h>
 #include <gflux/linux/abi.h>
 
 #include "aspace.h"
@@ -21,8 +23,18 @@ static long gflux_mm_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		return gflux_register_ram(ctx, arg);
 	case GFLUX_DEV_IO_PTE_BATCH:
 		return gflux_pte_batch(ctx, arg);
-	case GFLUX_DEV_IO_MM_FEATURES:
-		return IS_ENABLED(CONFIG_GFLUX_PKS) ? GFLUX_MM_FEATURE_LOCAL_REVOKE : 0;
+	case GFLUX_DEV_IO_MM_FEATURES: {
+		unsigned long features = IS_ENABLED(CONFIG_GFLUX_PKS) ?
+					 GFLUX_MM_FEATURE_LOCAL_REVOKE : 0;
+
+		/* CPUID alone does not tell the guest whether SMAP is active.
+		 * Use the software walk on CPUs with expensive CPL2 POPFQ.
+		 */
+		if (IS_ENABLED(CONFIG_RING2) && boot_cpu_data.x86_vendor == X86_VENDOR_INTEL &&
+		    (__read_cr4() & X86_CR4_SMAP))
+			features |= GFLUX_MM_FEATURE_DIRECT_UACCESS;
+		return features;
+	}
 	case GFLUX_DEV_IO_ASPACE_CREATE:
 		return gflux_aspace_create(ctx, arg);
 	case GFLUX_DEV_IO_ASPACE_DESTROY:

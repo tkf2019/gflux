@@ -31,8 +31,8 @@ struct gflux_user_frame *gflux_ring2_fixup(void)
 	struct gflux_kernel_fault *fault = &this_cpu_read(tls_pcpu.thread_state)->fault;
 	struct pt_regs regs;
 
-	/* Linux host uaccess resolves application pages through guest MM before
-	 * accessing RAM. Only an exception-table fixup may resume a kernel fault.
+	/* Faultable application copies resume at their exception-table fixup
+	 * with the remaining byte count and saved flags intact.
 	 */
 	memcpy(&regs, &fault->frame, sizeof(regs));
 	if (!fixup_exception(&regs, fault->vector, fault->error, fault->address)) {

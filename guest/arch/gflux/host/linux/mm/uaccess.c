@@ -7,6 +7,7 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <asm/futex.h>
+#include <asm/switcher.h>
 #include <gflux/linux/layout.h>
 
 struct gflux_user_page {
@@ -179,9 +180,93 @@ static void copy_page_bytes(void *dst, const void *src, unsigned long n)
 	}
 }
 
+/* CPL3 bootstrap and the PKS supervisor root have no current application
+ * mapping. Even on an app root the vmalloc hole is supervisor memory.
+ * Never pass a user-supplied range spanning that hole to a raw load.
+ */
+static __always_inline bool can_access_app(unsigned long addr, unsigned long size)
+{
+	struct mm_struct *mm;
+	unsigned short cs;
+
+	if (!IS_ENABLED(CONFIG_RING2) || IS_ENABLED(CONFIG_GFLUX_DETACH) || !gflux_direct_uaccess)
+		return false;
+	if (addr < PAGE_SIZE || addr >= TASK_SIZE || size > TASK_SIZE - addr ||
+	    (addr < VMALLOC_END && addr + size > VMALLOC_START))
+		return false;
+	mm = current->mm;
+	asm volatile("mov %%cs,%0" : "=r" (cs));
+	/* A single copy can span multiple calls from an iterator. Once
+	 * guest MM has queued translations for RUN, continue on the
+	 * software mapping until they have been published.
+	 */
+	return cs == GFLUX_RING2_CS && mm && mm->context.aspace_id &&
+	       mm->context.aspace_id == raw_cpu_read(tls_pcpu.aspace_id) &&
+	       !current->thread.nr_pte_ops && !current->thread.publish.count &&
+	       !READ_ONCE(raw_cpu_read(tls_pcpu.thread_state)->publish.switch_root);
+}
+
+/* CPL2 cannot execute STAC or CLAC. Save the flags across the faultable
+ * instruction so the exception-table fixup takes the same restore path.
+ * Keep the whole AC interval inline, with no calls or guest scheduling.
+ */
+static __always_inline unsigned long app_access_begin(void)
+{
+	unsigned long flags, enabled;
+
+	asm volatile("lfence\n\t"
+		     "pushfq; popq %0\n\t"
+		     "movq %0,%1; orq %2,%1\n\t"
+		     "pushq %1; popfq"
+		     : "=&r" (flags), "=&r" (enabled)
+		     : "i" (X86_EFLAGS_AC) : "memory", "cc");
+	return flags;
+}
+
+static __always_inline void app_access_end(unsigned long flags)
+{
+	asm volatile("pushq %0; popfq" : : "r" (flags) : "memory", "cc");
+}
+
+static unsigned long transfer_app(void *kernel, unsigned long user,
+				  unsigned long size, bool write)
+{
+	void *dst = write ? (void *)user : kernel;
+	const void *src = write ? kernel : (const void *)user;
+	unsigned long flags = app_access_begin();
+
+	if (!src) {
+		asm volatile("1: rep stosb\n\t"
+			     "2:\n\t" _ASM_EXTABLE_UA(1b, 2b)
+			     : "+c" (size), "+D" (dst), ASM_CALL_CONSTRAINT
+			     : "a" (0) : "memory");
+	} else {
+		size = gflux_copy_nofault(dst, src, size);
+	}
+	app_access_end(flags);
+	return size;
+}
+
 static unsigned long transfer_user(void *kernel, unsigned long user,
 				   unsigned long size, bool write)
 {
+	/* A single page needs just one lookup and no AC transition.
+	 * Across a boundary REP can consume multiple published pages.
+	 * A writable shadow leaf already has a dirty guest PTE.
+	 */
+	if (size > PAGE_SIZE - offset_in_page(user) && can_access_app(user, size)) {
+		unsigned long left = transfer_app(kernel, user, size, write);
+
+		if (!left)
+			return 0;
+		/* A missing shadow PTE or a write to a clean/COW leaf
+		 * needs guest MM. REP already transferred the prefix.
+		 */
+		user += size - left;
+		if (kernel)
+			kernel += size - left;
+		size = left;
+	}
 	while (size) {
 		struct gflux_user_page page;
 		unsigned long n = min(size, PAGE_SIZE - offset_in_page(user));
@@ -206,7 +291,7 @@ static unsigned long transfer_user(void *kernel, unsigned long user,
 unsigned long raw_copy_from_user(void *dst, const void __user *src, unsigned long size)
 {
 	if (unlikely(current->thread.host_uaccess))
-		return gflux_copy_host(dst, (__force const void *)src, size);
+		return gflux_copy_nofault(dst, (__force const void *)src, size);
 	return transfer_user(dst, (unsigned long)src, size, false);
 }
 EXPORT_SYMBOL(raw_copy_from_user);
@@ -223,12 +308,45 @@ unsigned long __clear_user(void __user *addr, unsigned long size)
 }
 EXPORT_SYMBOL(__clear_user);
 
+/* Stop at the first NUL. On a fault, resume the software walk at the
+ * first unread byte, without fetching a previously copied prefix again.
+ */
+static __always_inline unsigned long read_app_string(char *dst, const char *src,
+						    unsigned long size, bool *nul)
+{
+	unsigned long left = size, flags;
+	unsigned char ended;
+
+	flags = app_access_begin();
+	asm volatile("1: movb (%%rsi), %%al\n\t"
+		     "test %%rdi, %%rdi; jz 2f\n\t"
+		     "movb %%al, (%%rdi); inc %%rdi\n\t"
+		     "2: inc %%rsi; dec %%rcx\n\t"
+		     "test %%al, %%al; jz 3f\n\t"
+		     "test %%rcx, %%rcx; jnz 1b\n\t"
+		     "4: mov $1, %%al\n\t"
+		     "3:\n\t" _ASM_EXTABLE_UA(1b, 4b)
+		     : "+S" (src), "+D" (dst), "+c" (left), "=a" (ended), ASM_CALL_CONSTRAINT
+		     : : "memory", "cc");
+	app_access_end(flags);
+	*nul = !ended;
+	return size - left;
+}
+
 /* The host bootstrap passes input strings, never an application pointer. */
 static unsigned long user_string(char *dst, unsigned long addr, unsigned long size)
 {
 	unsigned long done = 0;
 	bool host = current->thread.host_uaccess;
 
+	if (!host && can_access_app(addr, size)) {
+		bool nul;
+
+		done = read_app_string(dst, (const char *)addr, size, &nul);
+		if (nul)
+			return done;
+		addr += done;
+	}
 	while (done < size) {
 		struct gflux_user_page page;
 		unsigned long n = min(size - done, PAGE_SIZE - offset_in_page(addr));
@@ -248,7 +366,7 @@ static unsigned long user_string(char *dst, unsigned long addr, unsigned long si
 			char c;
 
 			if (host) {
-				if (gflux_copy_host(&c, src + i, 1))
+				if (gflux_copy_nofault(&c, src + i, 1))
 					return 0;
 			} else {
 				c = READ_ONCE(src[i]);
